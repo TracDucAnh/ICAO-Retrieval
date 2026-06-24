@@ -1,0 +1,12 @@
+documents/
+markdown/
+icao-annexes-json/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+*.sqlite3
+*.log
+.DS_Store
