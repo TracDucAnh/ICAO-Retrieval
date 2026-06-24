@@ -123,10 +123,9 @@ def embed_chunks(chunk_texts, model, batch_size, max_tokens):
 
     all_vecs = []
     total = len(chunk_texts)
-    batches = range(0, total, batch_size)
 
     with tqdm(total=total, desc="Embedding chunks", unit="chunk") as pbar:
-        for i in batches:
+        for i in range(0, total, batch_size):
             batch = chunk_texts[i:i + batch_size]
             out = model.encode(
                 batch,
@@ -135,6 +134,7 @@ def embed_chunks(chunk_texts, model, batch_size, max_tokens):
                 return_dense=True,
                 return_sparse=False,
                 return_colbert_vecs=False,
+                show_progress_bar=False,   # ← tắt bar nội bộ của BGE-M3
             )
             all_vecs.append(np.asarray(out["dense_vecs"], dtype="float32"))
             pbar.update(len(batch))
