@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-faiss_retriever.py
+faiss_indexer.py
 
-Query the FAISS index built by faiss_indexer.py and recover the EXACT raw
-text of every hit straight from the original _all_records.json — the
-index/metadata never stores a copy of the chunk text itself.
+Build a FAISS index from a collection of text chunks and their metadata.
+
 
 USAGE (CLI)
 -----------
-    python faiss_retriever.py \
+    python faiss_indexer.py \
         --index_dir faiss_store \
         --records_json icao-annexes-json/_all_records.json \
         --query "Who must protect cockpit voice recorder data?" \

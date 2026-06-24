@@ -1,1 +1,5 @@
 markitdown[pdf]
+numpy
+faiss-cpu        # hoặc faiss-gpu nếu dùng GPU NVIDIA
+FlagEmbedding
+torch
