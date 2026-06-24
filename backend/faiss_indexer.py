@@ -2,32 +2,65 @@
 """
 faiss_indexer.py
 
-Build a FAISS index from a collection of text chunks and their metadata.
+Build a FAISS dense-vector index over ICAO annex records using BAAI/bge-m3
+embeddings.
 
+INPUT
+-----
+A JSON file (e.g. icao-annexes-json/_all_records.json) holding a list of
+records shaped like:
 
-USAGE (CLI)
------------
-    python faiss_indexer.py \
-        --index_dir faiss_store \
-        --records_json icao-annexes-json/_all_records.json \
-        --query "Who must protect cockpit voice recorder data?" \
-        --top_k 5
+    {
+        "document": "Annex 19 — Safety Management",
+        "part": null,
+        "chapter": null,
+        "section": "4. Public disclosure",
+        "page_start": "APP 3-3",
+        "page_end": "APP 3-3",
+        "content": "..."
+    }
 
-USAGE (as a library)
----------------------
-    from faiss_retriever import FaissRetriever
+WHAT IT DOES
+------------
+1. Each record gets a stable `record_id` = its index in the JSON array.
+2. `content` is tokenized with the BGE-M3 tokenizer. If it fits in
+   --max_tokens (default 2048) it becomes a single chunk. Otherwise it is
+   split into overlapping chunks (overlap = --overlap_ratio * max_tokens,
+   default 15%).
+3. Every chunk only stores a `char_start` / `char_end` span back into the
+   ORIGINAL record's `content` string (never a copy of the text itself in
+   the metadata). This means raw text for any chunk can always be losslessly
+   recovered from `_all_records.json`:
 
-    retriever = FaissRetriever(
-        index_dir="faiss_store",
-        records_json="icao-annexes-json/_all_records.json",
-    )
-    hits = retriever.search("public disclosure of safety data", top_k=5)
-    for h in hits:
-        print(h["score"], h["chunk_id"], h["chunk_text"][:200])
+       record   = records[meta["record_id"]]
+       raw_text = record["content"][meta["char_start"]:meta["char_end"]]
 
-    # Direct lookup if you already have a chunk_id (e.g. from a previous
-    # search result you saved) and just want the raw text back:
-    raw = retriever.get_text_by_chunk_id("4::chunk001")
+   `chunk_id` is formatted as "<record_id>::chunk<NNN>" so it's human
+   readable and directly carries the record_id needed for that lookup.
+4. Each chunk's text is embedded with BAAI/bge-m3 (dense vector) via the
+   FlagEmbedding library.
+5. Vectors are L2-normalized and added to a faiss.IndexFlatIP (cosine
+   similarity via inner product). Embeddings are added in the exact same
+   order as the metadata list, so FAISS internal id `i` always corresponds
+   to `chunk_metadata[i]`.
+
+OUTPUT (written to --out_dir)
+------------------------------
+  index.faiss          the FAISS index
+  chunk_metadata.json  list of per-chunk metadata, aligned by FAISS id
+  index_config.json    model/build settings, for the retriever to reuse
+
+USAGE
+-----
+    python faiss_indexer.py icao-annexes-json/_all_records.json \
+        --out_dir faiss_store
+
+    # custom chunk size / overlap / batch size
+    python faiss_indexer.py icao-annexes-json/_all_records.json \
+        --out_dir faiss_store --max_tokens 2048 --overlap_ratio 0.15 \
+        --batch_size 8 --device cpu
+
+See faiss_retriever.py for querying the index this script produces.
 """
 
 import argparse
@@ -38,135 +71,248 @@ from pathlib import Path
 import numpy as np
 
 
-class FaissRetriever:
-    def __init__(self, index_dir, records_json, model_name=None, device=None):
-        import faiss  # local import: keep module import light for non-search use
+# --------------------------------------------------------------------------- #
+# Loading
+# --------------------------------------------------------------------------- #
 
-        index_dir = Path(index_dir)
+def load_records(json_path):
+    with open(json_path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+    if not isinstance(records, list):
+        raise ValueError(
+            f"Expected a JSON array of records in {json_path}, got {type(records).__name__}"
+        )
+    return records
 
-        with open(index_dir / "index_config.json", "r", encoding="utf-8") as f:
-            self.config = json.load(f)
 
-        with open(index_dir / "chunk_metadata.json", "r", encoding="utf-8") as f:
-            self.chunk_meta = json.load(f)  # aligned by FAISS id: chunk_meta[i] <-> faiss id i
+# --------------------------------------------------------------------------- #
+# Chunking
+# --------------------------------------------------------------------------- #
 
-        self.chunk_id_to_pos = {m["chunk_id"]: i for i, m in enumerate(self.chunk_meta)}
+def chunk_record_content(content, tokenizer, max_tokens, overlap_ratio):
+    """
+    Split `content` into chunks of at most `max_tokens` tokens, using a
+    sliding window with `overlap_ratio` overlap when content is longer than
+    max_tokens.
 
-        self.index = faiss.read_index(str(index_dir / "index.faiss"))
+    Returns a list of dicts: {"char_start", "char_end", "n_tokens"}
+    (char spans index into `content` itself).
+    """
+    if not content or not content.strip():
+        return []
 
-        with open(records_json, "r", encoding="utf-8") as f:
-            self.records = json.load(f)
+    encoding = tokenizer(content, add_special_tokens=False, return_offsets_mapping=True)
+    offsets = encoding["offset_mapping"]
+    n_tokens = len(offsets)
+    if n_tokens == 0:
+        return []
 
-        self._model_name = model_name or self.config["model_name"]
-        self._device = device
-        self._model = None  # lazy-loaded on first search() call
+    if n_tokens <= max_tokens:
+        return [{
+            "char_start": offsets[0][0],
+            "char_end": offsets[-1][1],
+            "n_tokens": n_tokens,
+        }]
 
-    # ----------------------------------------------------------------- #
-    # raw-text lookups (the core mapping the indexer was built to support)
-    # ----------------------------------------------------------------- #
+    stride = max(1, int(max_tokens * (1 - overlap_ratio)))
 
-    def get_record(self, record_id):
-        return self.records[record_id]
+    spans = []
+    start = 0
+    while start < n_tokens:
+        end = min(start + max_tokens, n_tokens)
+        spans.append({
+            "char_start": offsets[start][0],
+            "char_end": offsets[end - 1][1],
+            "n_tokens": end - start,
+        })
+        if end == n_tokens:
+            break
+        start += stride
 
-    def get_text_for_meta(self, meta):
-        """Recover the exact chunk text for a chunk_metadata entry."""
-        record = self.records[meta["record_id"]]
-        return record["content"][meta["char_start"]:meta["char_end"]]
+    return spans
 
-    def get_text_by_chunk_id(self, chunk_id):
-        pos = self.chunk_id_to_pos.get(chunk_id)
-        if pos is None:
-            raise KeyError(f"Unknown chunk_id: {chunk_id}")
-        return self.get_text_for_meta(self.chunk_meta[pos])
 
-    def get_full_record_content(self, record_id):
-        """Full, unchunked content of the parent record (useful for giving an
-        LLM more surrounding context than a single chunk)."""
-        return self.records[record_id]["content"]
+def build_chunks(records, tokenizer, max_tokens, overlap_ratio):
+    """
+    Walk every record and build the flat list of chunk texts + aligned
+    chunk metadata (same order/index in both lists -> same FAISS id later).
+    """
+    chunk_texts = []
+    chunk_meta = []
 
-    # ----------------------------------------------------------------- #
-    # embedding + search
-    # ----------------------------------------------------------------- #
+    for record_id, record in enumerate(records):
+        content = record.get("content") or ""
+        spans = chunk_record_content(content, tokenizer, max_tokens, overlap_ratio)
 
-    def _ensure_model(self):
-        if self._model is not None:
-            return
-        device = self._device
-        if device is None:
-            try:
-                import torch
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-            except Exception:
-                device = "cpu"
-        from FlagEmbedding import BGEM3FlagModel
-        self._model = BGEM3FlagModel(self._model_name, use_fp16=(device != "cpu"), device=device)
+        for chunk_idx, span in enumerate(spans):
+            chunk_text = content[span["char_start"]:span["char_end"]]
+            chunk_id = f"{record_id}::chunk{chunk_idx:03d}"
 
-    def embed_query(self, query):
-        import faiss
-        self._ensure_model()
-        out = self._model.encode(
-            [query],
-            max_length=self.config.get("max_tokens", 2048) + 16,
+            chunk_texts.append(chunk_text)
+            chunk_meta.append({
+                "chunk_id": chunk_id,
+                "record_id": record_id,
+                "chunk_idx": chunk_idx,
+                "n_chunks_in_record": len(spans),
+                "char_start": span["char_start"],
+                "char_end": span["char_end"],
+                "n_tokens": span["n_tokens"],
+                # denormalized fields kept only for convenience/filtering,
+                # the source of truth for raw text stays _all_records.json
+                "document": record.get("document"),
+                "part": record.get("part"),
+                "chapter": record.get("chapter"),
+                "section": record.get("section"),
+                "page_start": record.get("page_start"),
+                "page_end": record.get("page_end"),
+            })
+
+    return chunk_texts, chunk_meta
+
+
+# --------------------------------------------------------------------------- #
+# Embedding (heavy deps imported lazily so --help / chunk logic don't need them)
+# --------------------------------------------------------------------------- #
+
+def get_device(requested):
+    if requested:
+        return requested
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def load_bge_m3(model_name, device):
+    from FlagEmbedding import BGEM3FlagModel
+    return BGEM3FlagModel(model_name, use_fp16=(device != "cpu"), device=device)
+
+
+def embed_chunks(chunk_texts, model, batch_size, max_tokens):
+    if not chunk_texts:
+        return np.zeros((0, 0), dtype="float32")
+
+    all_vecs = []
+    total = len(chunk_texts)
+    for i in range(0, total, batch_size):
+        batch = chunk_texts[i:i + batch_size]
+        out = model.encode(
+            batch,
+            batch_size=batch_size,
+            max_length=max_tokens + 16,  # small headroom for special tokens
             return_dense=True,
             return_sparse=False,
             return_colbert_vecs=False,
         )
-        vec = np.asarray(out["dense_vecs"], dtype="float32")
-        faiss.normalize_L2(vec)
-        return vec
+        all_vecs.append(np.asarray(out["dense_vecs"], dtype="float32"))
+        done = min(i + batch_size, total)
+        print(f"  embedded {done}/{total} chunks", file=sys.stderr)
 
-    def search(self, query, top_k=5):
-        qvec = self.embed_query(query)
-        scores, ids = self.index.search(qvec, top_k)
+    return np.vstack(all_vecs)
 
-        results = []
-        for score, faiss_id in zip(scores[0], ids[0]):
-            if faiss_id == -1:
-                continue
-            meta = self.chunk_meta[faiss_id]
-            results.append({
-                "score": float(score),
-                "chunk_id": meta["chunk_id"],
-                "record_id": meta["record_id"],
-                "chunk_idx": meta["chunk_idx"],
-                "document": meta["document"],
-                "part": meta["part"],
-                "chapter": meta["chapter"],
-                "section": meta["section"],
-                "page_start": meta["page_start"],
-                "page_end": meta["page_end"],
-                "chunk_text": self.get_text_for_meta(meta),
-            })
-        return results
 
+# --------------------------------------------------------------------------- #
+# FAISS index
+# --------------------------------------------------------------------------- #
+
+def build_faiss_index(vectors):
+    import faiss
+
+    if vectors.shape[0] == 0:
+        raise ValueError("No vectors to index (no chunks were produced).")
+
+    vectors = np.ascontiguousarray(vectors, dtype="float32")
+    faiss.normalize_L2(vectors)  # so inner product == cosine similarity
+
+    dim = vectors.shape[1]
+    index = faiss.IndexFlatIP(dim)
+    index.add(vectors)
+    return index
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
 
 def main():
-    parser = argparse.ArgumentParser(description="Query a BGE-M3 FAISS index built by faiss_indexer.py")
-    parser.add_argument("--index_dir", required=True, help="Directory produced by faiss_indexer.py --out_dir")
-    parser.add_argument("--records_json", required=True, help="Path to the original _all_records.json")
-    parser.add_argument("--query", required=True)
-    parser.add_argument("--top_k", type=int, default=5)
-    parser.add_argument("--model_name", default=None, help="Override embedding model (default: from index_config.json)")
-    parser.add_argument("--device", default=None)
+    parser = argparse.ArgumentParser(
+        description="Build a FAISS BGE-M3 index over ICAO annex records."
+    )
+    parser.add_argument(
+        "records_json",
+        help="Path to _all_records.json (a JSON array of {document, part, chapter, "
+             "section, page_start, page_end, content} records).",
+    )
+    parser.add_argument(
+        "--out_dir",
+        required=True,
+        help="Directory to write index.faiss / chunk_metadata.json / index_config.json into.",
+    )
+    parser.add_argument("--model_name", default="BAAI/bge-m3",
+                         help="Embedding model (default: BAAI/bge-m3).")
+    parser.add_argument("--max_tokens", type=int, default=2048,
+                         help="Max tokens per chunk (default: 2048).")
+    parser.add_argument("--overlap_ratio", type=float, default=0.15,
+                         help="Overlap fraction of max_tokens used when a record's "
+                              "content must be split into multiple chunks (default: 0.15).")
+    parser.add_argument("--batch_size", type=int, default=12,
+                         help="Embedding batch size (default: 12).")
+    parser.add_argument("--device", default=None,
+                         help="cuda / cpu. Default: auto-detect.")
     args = parser.parse_args()
 
-    retriever = FaissRetriever(
-        index_dir=args.index_dir,
-        records_json=args.records_json,
-        model_name=args.model_name,
-        device=args.device,
-    )
-    results = retriever.search(args.query, top_k=args.top_k)
+    if not (0.0 <= args.overlap_ratio < 1.0):
+        parser.error("--overlap_ratio must be in [0.0, 1.0)")
 
-    if not results:
-        print("No results.")
-        return
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    for i, r in enumerate(results, 1):
-        print(f"\n#{i}  score={r['score']:.4f}  chunk_id={r['chunk_id']}")
-        print(f"    document: {r['document']}")
-        print(f"    section : {r['section']}   pages: {r['page_start']}-{r['page_end']}")
-        print(f"    text    : {r['chunk_text'][:400]}{'...' if len(r['chunk_text']) > 400 else ''}")
+    print(f"Loading records from {args.records_json}", file=sys.stderr)
+    records = load_records(args.records_json)
+    print(f"Loaded {len(records)} records", file=sys.stderr)
+
+    print(f"Loading tokenizer for {args.model_name}", file=sys.stderr)
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+
+    chunk_texts, chunk_meta = build_chunks(records, tokenizer, args.max_tokens, args.overlap_ratio)
+    print(f"Built {len(chunk_texts)} chunks from {len(records)} records "
+          f"(max_tokens={args.max_tokens}, overlap_ratio={args.overlap_ratio})", file=sys.stderr)
+
+    device = get_device(args.device)
+    print(f"Loading BGE-M3 ({args.model_name}) on {device}", file=sys.stderr)
+    model = load_bge_m3(args.model_name, device)
+
+    print("Embedding chunks...", file=sys.stderr)
+    vectors = embed_chunks(chunk_texts, model, args.batch_size, args.max_tokens)
+
+    print("Building FAISS index...", file=sys.stderr)
+    index = build_faiss_index(vectors)
+
+    index_path = out_dir / "index.faiss"
+    meta_path = out_dir / "chunk_metadata.json"
+    config_path = out_dir / "index_config.json"
+
+    import faiss
+    faiss.write_index(index, str(index_path))
+
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(chunk_meta, f, ensure_ascii=False, indent=2)
+
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "model_name": args.model_name,
+            "max_tokens": args.max_tokens,
+            "overlap_ratio": args.overlap_ratio,
+            "embedding_dim": int(vectors.shape[1]) if vectors.shape[0] else None,
+            "n_chunks": len(chunk_texts),
+            "n_records": len(records),
+            "source_records_json": str(Path(args.records_json).resolve()),
+        }, f, ensure_ascii=False, indent=2)
+
+    print(f"Done.\n  index    -> {index_path}\n  metadata -> {meta_path}\n  config   -> {config_path}",
+          file=sys.stderr)
 
 
 if __name__ == "__main__":
