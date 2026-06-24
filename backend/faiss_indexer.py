@@ -121,21 +121,35 @@ def embed_chunks(chunk_texts, model, batch_size, max_tokens):
     if not chunk_texts:
         return np.zeros((0, 0), dtype="float32")
 
+    import tqdm as tqdm_module
+
     all_vecs = []
     total = len(chunk_texts)
 
     with tqdm(total=total, desc="Embedding chunks", unit="chunk") as pbar:
         for i in range(0, total, batch_size):
             batch = chunk_texts[i:i + batch_size]
-            out = model.encode(
-                batch,
-                batch_size=batch_size,
-                max_length=max_tokens + 16,
-                return_dense=True,
-                return_sparse=False,
-                return_colbert_vecs=False,
-                show_progress_bar=False,   # ← tắt bar nội bộ của BGE-M3
-            )
+
+            # Patch disable flag trực tiếp
+            tqdm_module.tqdm.__init__.__defaults__  # đảm bảo access được
+
+            _orig_print = tqdm_module.tqdm.display
+
+            # Cách đơn giản nhất: set TQDM_DISABLE env var tạm thời
+            import os
+            os.environ["TQDM_DISABLE"] = "1"
+            try:
+                out = model.encode(
+                    batch,
+                    batch_size=batch_size,
+                    max_length=max_tokens + 16,
+                    return_dense=True,
+                    return_sparse=False,
+                    return_colbert_vecs=False,
+                )
+            finally:
+                del os.environ["TQDM_DISABLE"]
+
             all_vecs.append(np.asarray(out["dense_vecs"], dtype="float32"))
             pbar.update(len(batch))
 
