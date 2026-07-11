@@ -1,0 +1,18 @@
+TỔNG KẾT BUILD KNOWLEDGE GRAPH
+================================
+Số record đã xử lý  : 2471
+Số Document         : 27
+Số Chapter          : 502
+Số REFERENCES edge  : 370
+Chế độ extraction   : LLM (Qwen/Qwen2.5-1.5B-Instruct)
+Chunk fallback rule-based (LLM parse lỗi): 192
+Thời gian chạy      : 2551.9s
+
+Số lượng entity theo loại:
+  - Requirement : 438
+  - Objective   : 453
+  - Definition  : 2046
+  - Artifact    : 4
+  - Verification: 38
+
+Tổng entity: 2979

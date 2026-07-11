@@ -1,5 +1,21 @@
+# Các thư viện cơ bản
 markitdown[pdf]
 numpy
-faiss-cpu        # hoặc faiss-gpu nếu dùng GPU NVIDIA
+neo4j>=5.0.0
+tqdm>=4.66.0
+
+# Thư viện AI (Cần cài đặt torch từ trang chủ Pytorch với index-url)
+transformers>=4.37.0
+accelerate>=0.26.0
 FlagEmbedding
-torch
+
+# FAISS tối ưu cho NVIDIA GPU
+faiss-cpu
+fastapi 
+uvicorn
+
+streamlit 
+requests
+
+bitsandbytes 
+accelerate

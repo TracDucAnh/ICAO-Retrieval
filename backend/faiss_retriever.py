@@ -102,43 +102,75 @@ class FaissRetriever:
         from FlagEmbedding import BGEM3FlagModel
         self._model = BGEM3FlagModel(self._model_name, use_fp16=(device != "cpu"), device=device)
 
-    def embed_query(self, query):
+    def embed_queries(self, queries):
+        """Embed multiple queries in a single forward pass through BGE-M3.
+        FlagEmbedding's .encode() already batches internally when given a
+        list, so batching queries that would otherwise be embedded one call
+        at a time (e.g. the raw + LLM-refined version of the same user
+        question) cuts embedding-model calls from N down to 1."""
         import faiss
         self._ensure_model()
+        queries = list(queries)
         out = self._model.encode(
-            [query],
+            queries,
             max_length=self.config.get("max_tokens", 2048) + 16,
             return_dense=True,
             return_sparse=False,
             return_colbert_vecs=False,
         )
-        vec = np.asarray(out["dense_vecs"], dtype="float32")
-        faiss.normalize_L2(vec)
-        return vec
+        vecs = np.asarray(out["dense_vecs"], dtype="float32")
+        faiss.normalize_L2(vecs)
+        return vecs
+
+    def embed_query(self, query):
+        """Single-query convenience wrapper around embed_queries(), kept so
+        any existing caller of embed_query() keeps working unchanged."""
+        return self.embed_queries([query])
+
+    @staticmethod
+    def _hit_from_meta(score, meta, chunk_text):
+        return {
+            "score": float(score),
+            "chunk_id": meta["chunk_id"],
+            "record_id": meta["record_id"],
+            "chunk_idx": meta["chunk_idx"],
+            "document": meta["document"],
+            "part": meta["part"],
+            "chapter": meta["chapter"],
+            "section": meta["section"],
+            "page_start": meta["page_start"],
+            "page_end": meta["page_end"],
+            "chunk_text": chunk_text,
+        }
+
+    def search_batch(self, queries, top_k=5):
+        """Search for several queries at once: ONE batched embedding call via
+        embed_queries(), then ONE batched faiss.Index.search() call (FAISS
+        natively accepts a 2D array of several query vectors and returns a
+        result row per query), instead of looping search() once per query.
+        Returns a list of hit-lists, one per input query, in the same order."""
+        queries = list(queries)
+        if not queries:
+            return []
+
+        qvecs = self.embed_queries(queries)
+        scores, ids = self.index.search(qvecs, top_k)
+
+        all_results = []
+        for row_scores, row_ids in zip(scores, ids):
+            results = []
+            for score, faiss_id in zip(row_scores, row_ids):
+                if faiss_id == -1:
+                    continue
+                meta = self.chunk_meta[faiss_id]
+                results.append(self._hit_from_meta(score, meta, self.get_text_for_meta(meta)))
+            all_results.append(results)
+        return all_results
 
     def search(self, query, top_k=5):
-        qvec = self.embed_query(query)
-        scores, ids = self.index.search(qvec, top_k)
-
-        results = []
-        for score, faiss_id in zip(scores[0], ids[0]):
-            if faiss_id == -1:
-                continue
-            meta = self.chunk_meta[faiss_id]
-            results.append({
-                "score": float(score),
-                "chunk_id": meta["chunk_id"],
-                "record_id": meta["record_id"],
-                "chunk_idx": meta["chunk_idx"],
-                "document": meta["document"],
-                "part": meta["part"],
-                "chapter": meta["chapter"],
-                "section": meta["section"],
-                "page_start": meta["page_start"],
-                "page_end": meta["page_end"],
-                "chunk_text": self.get_text_for_meta(meta),
-            })
-        return results
+        """Single-query convenience wrapper around search_batch(), kept so
+        any existing caller of search() keeps working unchanged."""
+        return self.search_batch([query], top_k=top_k)[0]
 
 
 def main():

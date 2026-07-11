@@ -1,0 +1,61 @@
+{
+  "model_name": "BAAI/bge-m3",
+  "num_questions": 200,
+  "top_k_search": 10,
+  "recall_ks": [
+    1,
+    3,
+    5,
+    10
+  ],
+  "applicable_counts": {
+    "document": 200,
+    "part": 14,
+    "chapter": 186,
+    "section": 170,
+    "page": 200
+  },
+  "metrics": {
+    "document": {
+      "recall@1": 0.85,
+      "recall@3": 0.91,
+      "recall@5": 0.925,
+      "recall@10": 0.935,
+      "mrr": 0.8815059523809523,
+      "ndcg@10": 0.8938359107552539
+    },
+    "part": {
+      "recall@1": 0.815,
+      "recall@3": 0.875,
+      "recall@5": 0.9,
+      "recall@10": 0.905,
+      "mrr": 0.847297619047619,
+      "ndcg@10": 0.8597827220750521
+    },
+    "chapter": {
+      "recall@1": 0.53,
+      "recall@3": 0.67,
+      "recall@5": 0.725,
+      "recall@10": 0.785,
+      "mrr": 0.6087817460317458,
+      "ndcg@10": 0.6374911207038053
+    },
+    "section": {
+      "recall@1": 0.23,
+      "recall@3": 0.47,
+      "recall@5": 0.55,
+      "recall@10": 0.63,
+      "mrr": 0.36170634920634936,
+      "ndcg@10": 0.4258987388997243
+    },
+    "page": {
+      "recall@1": 0.225,
+      "recall@3": 0.46,
+      "recall@5": 0.53,
+      "recall@10": 0.605,
+      "mrr": 0.35137301587301606,
+      "ndcg@10": 0.41209452612398145
+    }
+  },
+  "kg_error_breakdown": null
+}
